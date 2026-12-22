@@ -1,18 +1,19 @@
 # MTNet
 
 A Motor Town plugin that sits in front of the game's network layer and gives you
-an in-browser control panel for its console variables.
+an in-game control panel for its console variables.
 
 MTNet points the game's host and web server URLs at a local proxy, so it can read
 the config the server hands out and merge your own console-variable overrides on
-top of it. A tablet-style panel — press **CTRL+F9** to open it in your browser —
+top of it. A tablet-style panel — press **CTRL+F9** to open it inside the game, CTRL+F9 or Esc to close it
+(`[MTNet] InGame=0` opens it in your browser instead) —
 lets you:
 
 - see and edit the live console variables the server is running
 - browse the full engine catalogue (2,500+ names, Motor Town's own `mh.*` among
   them) and add any of them
 - save and load templates (config presets — a few examples ship in
-  `mt_net_templates\`)
+  `mt_net_templates\`); make, edit, import, duplicate and delete them in the panel
 - watch what the server pushes at the game (feedback / leaderboard / news)
 
 On a dedicated server the panel is reachable too, protected by a password written
@@ -38,10 +39,11 @@ release) into the game:
 | file | goes in |
 |------|---------|
 | `mt_plugin_MTNet.dll` | `MotorTown\Binaries\Win64\plugins\` |
-| `mt_net_panel.html`   | `MotorTown\Binaries\Win64\` |
 | `mt_net_templates\`   | `MotorTown\Binaries\Win64\` (optional presets) |
 
 Launch the game and press **CTRL+F9** to open the panel.
+
+Works on Motor Town 0.7.21.
 
 ## Build
 

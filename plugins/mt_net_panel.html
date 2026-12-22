@@ -22,6 +22,12 @@
                                    "configs": { "cvar.name": value, ... } }, ... ]
     POST /api/apply-template <- { "name": "template_name" }
                               -> { "status": "applied", "message": "..." }
+    POST /api/template-save <- { "original": "old_name or empty", "name", "title", "description",
+                                 "author", "configs": {...}, "overwrite": true? }
+                              -> { "status": "saved" | "exists" | "error", "message", "name" }
+    POST /api/template-duplicate | template-delete <- { "name": "..." }
+    POST /api/template-export <- { "name": "..." } -> { "status": "ok", "json": "<the file>" }
+    GET  /api/ini-cvars     -> { "configs": {...} }  (what MTNet sets now, from mt_net.ini [CVars])
     GET  /api/all-vars      -> [ "fx.NiagaraAllowComputeShaders", ... ]
                               (names only, the catalogue of every console
                               variable the engine knows about)
@@ -610,7 +616,7 @@ button,input{font:inherit;color:inherit}
 .tpl__author{color:var(--text-3)}
 .tpl__count{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
 .tpl__name{font-size:11.5px;color:var(--text-4);overflow-wrap:anywhere}
-.tpl__desc{margin:0;color:var(--text-2);font-size:13.5px;max-inline-size:78ch;overflow-wrap:anywhere}
+.tpl__desc{margin:0;color:var(--text-2);font-size:13.5px;max-inline-size:78ch;overflow-wrap:anywhere;white-space:pre-line}
 .tpl__toggle{
   align-self:flex-start;
   display:inline-flex;
@@ -650,6 +656,58 @@ button,input{font:inherit;color:inherit}
 .tpl__key{font-size:12.5px;color:var(--accent-hi);overflow-wrap:anywhere}
 .tpl__val{font-family:var(--font-mono);font-size:12.5px;color:var(--text-2);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .tpl__novars{padding:var(--s3);color:var(--text-4);font-size:12.5px}
+.tpl__actions{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
+.tpl__actions .topbar__spacer{flex:1 1 auto}
+.tpl__confirm{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;font-size:12.5px;color:#ffc8c2}
+
+/* the template editor: takes the list's place while it is open */
+.tpled{
+  min-block-size:0;
+  overflow:auto;
+  padding:var(--s4) var(--s6) var(--s6);
+  display:flex;
+  flex-direction:column;
+  gap:var(--s4);
+  scrollbar-width:thin;
+  scrollbar-color:var(--surface-3) transparent;
+}
+.tpled__grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:var(--s3)}
+.tpled__field{display:flex;flex-direction:column;gap:4px;min-inline-size:0}
+.tpled__field--wide{grid-column:1/-1}
+.tpled__label{font-size:12px;color:var(--text-3)}
+.tpled__hint{font-size:11.5px;color:var(--text-4)}
+.tinput{
+  inline-size:100%;
+  padding:7px var(--s3);
+  border:1px solid var(--line-2);
+  border-radius:var(--r-ctl);
+  background:var(--surface);
+  color:var(--text);
+  font:inherit;
+  font-size:13px;
+}
+.tinput--mono{font-family:var(--font-mono);font-size:12.5px}
+.tinput:hover{border-color:var(--line-3)}
+.tinput:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+textarea.tinput{resize:vertical;min-block-size:64px;line-height:1.45}
+.tpled__tabs{display:flex;gap:var(--s2);border-block-end:1px solid var(--line)}
+.tpled__tab{
+  padding:6px var(--s3);
+  border:0;
+  border-block-end:2px solid transparent;
+  background:transparent;
+  color:var(--text-3);
+  font:inherit;
+  font-size:13px;
+  cursor:pointer;
+}
+.tpled__tab[aria-selected="true"]{color:var(--text);border-block-end-color:var(--accent)}
+.tpled__tab:focus-visible{outline:none;box-shadow:var(--focus)}
+.tpled__rows{display:flex;flex-direction:column;gap:var(--s2)}
+.tpled__row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,180px) auto;gap:var(--s2);align-items:center}
+.tpled__error{margin:0;color:#ffc8c2;font-size:12.5px}
+.tpled__bar{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
+.tpled__bar .topbar__spacer{flex:1 1 auto}
 
 /* ---------- catalogue ------------------------------------------------------ */
 /* thousands of short names: a dense grid of monospace names, one scroll area */
@@ -939,6 +997,12 @@ kbd{
     block-size:13px;
     flex:none;
   }
+/* inside the game's browser: no text to select by accident, and our own hover tip, the native one is tiny there */
+*{-webkit-user-select:none;user-select:none;-webkit-user-drag:none}
+input,textarea,select,pre{-webkit-user-select:text;user-select:text}
+#tip{position:fixed;z-index:1000;max-width:360px;padding:9px 13px;border-radius:9px;background:#141416f5;border:1px solid #3a3a40;
+  box-shadow:0 10px 30px #000c;color:#eee;font-size:16px;line-height:1.35;pointer-events:none;opacity:0;transition:opacity .12s}
+#tip.on{opacity:1}
 </style>
 </head>
 <body>
@@ -1164,8 +1228,47 @@ kbd{
                 </svg>
                 Refresh
               </button>
+              <button class="btn btn--sm" type="button" id="btnTplNew">New</button>
+              <button class="btn btn--sm" type="button" id="btnTplFromConfig" title="A new template with the console variables MTNet sets now">From current config</button>
+              <button class="btn btn--sm" type="button" id="btnTplImport" title="Paste a template's JSON">Import</button>
             </div>
             <div class="tpllist" id="tplList"></div>
+            <div class="tpled" id="tplEditor" hidden>
+              <h2 class="topbar__title" style="font-size:15px;margin:0" id="tplEdHeading">New template</h2>
+              <div class="tpled__grid">
+                <label class="tpled__field"><span class="tpled__label">Title</span>
+                  <input class="tinput" id="tplEdTitle" type="text" autocomplete="off" spellcheck="false"></label>
+                <label class="tpled__field"><span class="tpled__label">File name</span>
+                  <input class="tinput tinput--mono" id="tplEdName" type="text" autocomplete="off" spellcheck="false" placeholder="from the title">
+                  <span class="tpled__hint">letters, digits and _ ; saved as mt_net_templates\&lt;name&gt;.json</span></label>
+                <label class="tpled__field"><span class="tpled__label">Author</span>
+                  <input class="tinput" id="tplEdAuthor" type="text" autocomplete="off" spellcheck="false"></label>
+                <label class="tpled__field tpled__field--wide"><span class="tpled__label">Description</span>
+                  <textarea class="tinput" id="tplEdDesc" rows="2"></textarea></label>
+              </div>
+              <div class="tpled__tabs" role="tablist">
+                <button class="tpled__tab" type="button" role="tab" id="tplEdTabVars" aria-selected="true">Variables</button>
+                <button class="tpled__tab" type="button" role="tab" id="tplEdTabJson" aria-selected="false">JSON</button>
+              </div>
+              <div id="tplEdVarsPane">
+                <div class="tpled__rows" id="tplEdRows"></div>
+                <div class="tpled__bar" style="margin-top:var(--s2)">
+                  <button class="btn btn--sm" type="button" id="btnTplAddRow">Add variable</button>
+                </div>
+              </div>
+              <div id="tplEdJsonPane" hidden>
+                <textarea class="tinput tinput--mono" id="tplEdJson" rows="16" spellcheck="false"
+                          aria-label="The template as JSON"></textarea>
+                <span class="tpled__hint">Paste or edit the whole template: {"title", "description", "author", "configs": {...}}</span>
+              </div>
+              <p class="tpled__error" id="tplEdError" hidden></p>
+              <div class="tpled__bar">
+                <button class="btn btn--primary btn--sm" type="button" id="btnTplSave">Save</button>
+                <button class="btn btn--danger btn--sm" type="button" id="btnTplOverwrite" hidden>Overwrite it</button>
+                <button class="btn btn--sm" type="button" id="btnTplCancel">Cancel</button>
+              </div>
+              <datalist id="tplVarNames"></datalist>
+            </div>
           </section>
 
           <!-- ---------- server data ---------- -->
@@ -1966,6 +2069,39 @@ kbd{
     card.appendChild(toggle);
     card.appendChild(varsBox);
 
+    /* edit, copy, delete: the delete asks on the card itself */
+    var actions = mk('div', 'tpl__actions');
+    var editBtn = mk('button', 'btn btn--sm', 'Edit');
+    var dupBtn = mk('button', 'btn btn--sm', 'Duplicate');
+    var copyBtn = mk('button', 'btn btn--sm', 'Copy JSON');
+    var delBtn = mk('button', 'btn btn--sm btn--ghost', 'Delete');
+    var ask = mk('div', 'tpl__confirm');
+    ask.hidden = true;
+    ask.appendChild(mk('span', null, 'Delete ' + title + '? The file goes too.'));
+    var yesBtn = mk('button', 'btn btn--danger btn--sm', 'Delete');
+    var noBtn = mk('button', 'btn btn--sm', 'Keep it');
+    ask.appendChild(yesBtn);
+    ask.appendChild(noBtn);
+    [editBtn, dupBtn, copyBtn, delBtn, yesBtn, noBtn].forEach(function(b){ b.type = 'button'; });
+    actions.appendChild(editBtn);
+    actions.appendChild(dupBtn);
+    actions.appendChild(copyBtn);
+    actions.appendChild(mk('span', 'topbar__spacer'));
+    actions.appendChild(delBtn);
+    card.appendChild(actions);
+    card.appendChild(ask);
+
+    editBtn.addEventListener('click', function(){ openTemplateEditor(template); });
+    dupBtn.addEventListener('click', function(){
+      templateCall('/api/template-duplicate', { name: name }, dupBtn);
+    });
+    copyBtn.addEventListener('click', function(){ copyTemplateJson(name); });
+    delBtn.addEventListener('click', function(){ ask.hidden = false; delBtn.disabled = true; noBtn.focus(); });
+    noBtn.addEventListener('click', function(){ ask.hidden = true; delBtn.disabled = false; delBtn.focus(); });
+    yesBtn.addEventListener('click', function(){
+      templateCall('/api/template-delete', { name: name }, yesBtn);
+    });
+
     toggle.addEventListener('click', function(){
       var open = toggle.getAttribute('aria-expanded') === 'true';
       toggle.setAttribute('aria-expanded', open ? 'false' : 'true');
@@ -2024,6 +2160,246 @@ kbd{
       });
   }
 
+  /* ---------- template editing -------------------------------------------- */
+
+  /* POST to a template endpoint; on success the catalogue reloads. */
+  function templateCall(url, body, button){
+    if (button) button.disabled = true;
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(body)
+    })
+      .then(function(response){
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return readJSON(response);
+      })
+      .then(function(data){
+        data = data || {};
+        var good = data.status === 'saved' || data.status === 'deleted';
+        if (data.status !== 'exists' && data.status !== 'ok')   /* ok: an export, its caller says what happened */
+          toast(good ? 'ok' : 'error', toText(data.message) || (good ? 'Done.' : 'The plugin refused that.'));
+        if (good) loadTemplates(true);
+        return data;
+      })
+      .catch(function(err){
+        toast('error', 'The plugin did not answer' + (err && err.message ? ' (' + err.message + ').' : '.'));
+        return null;
+      })
+      .then(function(data){
+        if (button) button.disabled = false;
+        return data;
+      });
+  }
+
+  function copyTemplateJson(name){
+    templateCall('/api/template-export', { name: name }).then(function(data){
+      if (!data || data.status !== 'ok') return;
+      copyText(data.json, function(ok){
+        if (ok) { toast('ok', 'Template JSON copied.'); return; }
+        /* no clipboard: show it in the editor's JSON tab, selected, to copy by hand */
+        var t = findTemplateByName(name) || {};
+        openTemplateEditor(t);
+        showEditorTab('json');
+        tplEd.json.value = data.json;
+        tplEd.json.focus();
+        tplEd.json.select();
+        toast('error', 'The clipboard is not available here: the JSON is selected, copy it with Ctrl+C.');
+      });
+    });
+  }
+
+  function findTemplateByName(name){
+    for (var i = 0; i < state.templates.length; i++)
+      if (state.templates[i] && state.templates[i].name === name) return state.templates[i];
+    return null;
+  }
+
+  var tplEd = {
+    original: '',     /* the template being edited; '' for a new one */
+    tab: 'vars',
+    root: $('tplEditor'), heading: $('tplEdHeading'),
+    title: $('tplEdTitle'), name: $('tplEdName'), author: $('tplEdAuthor'), desc: $('tplEdDesc'),
+    tabVars: $('tplEdTabVars'), tabJson: $('tplEdTabJson'),
+    varsPane: $('tplEdVarsPane'), jsonPane: $('tplEdJsonPane'),
+    rows: $('tplEdRows'), json: $('tplEdJson'), error: $('tplEdError'),
+    save: $('btnTplSave'), overwrite: $('btnTplOverwrite'), cancel: $('btnTplCancel'),
+    addRow: $('btnTplAddRow'), names: $('tplVarNames')
+  };
+
+  function editorError(message){
+    tplEd.error.textContent = message || '';
+    tplEd.error.hidden = !message;
+  }
+
+  function addEditorRow(key, value){
+    var row = mk('div', 'tpled__row');
+    var k = mk('input', 'tinput tinput--mono');
+    k.type = 'text'; k.value = key || ''; k.placeholder = 'mh.someVariable';
+    k.setAttribute('list', 'tplVarNames'); k.setAttribute('aria-label', 'Console variable');
+    k.spellcheck = false; k.autocomplete = 'off';
+    var v = mk('input', 'tinput tinput--mono');
+    v.type = 'text'; v.value = toText(value); v.placeholder = 'value';
+    v.setAttribute('aria-label', 'Value'); v.spellcheck = false; v.autocomplete = 'off';
+    var del = mk('button', 'iconbtn');
+    del.type = 'button'; del.title = 'Remove this variable'; del.setAttribute('aria-label', 'Remove this variable');
+    del.appendChild(svgIcon(['M6 6l12 12', 'M18 6 6 18'], { size: '14' }));
+    del.addEventListener('click', function(){ row.parentNode.removeChild(row); });
+    row.appendChild(k); row.appendChild(v); row.appendChild(del);
+    tplEd.rows.appendChild(row);
+    return k;
+  }
+
+  /* The editor's fields as a template object; null (with the error shown) if a row is half filled. */
+  function editorTemplate(){
+    var configs = {};
+    var rows = tplEd.rows.querySelectorAll('.tpled__row');
+    for (var i = 0; i < rows.length; i++){
+      var inputs = rows[i].querySelectorAll('input');
+      var key = inputs[0].value.trim(), raw = inputs[1].value;
+      if (!key && !raw.trim()) continue;
+      if (!key){ editorError('A value has no variable name.'); inputs[0].focus(); return null; }
+      configs[key] = coerceNewValue(templateValueFor(key), raw);
+    }
+    return { title: tplEd.title.value.trim(), description: tplEd.desc.value, author: tplEd.author.value.trim(), configs: configs };
+  }
+
+  function fillEditor(t){
+    tplEd.title.value = toText(t.title);
+    tplEd.author.value = toText(t.author);
+    tplEd.desc.value = toText(t.description);
+    tplEd.rows.textContent = '';
+    var configs = (t.configs && typeof t.configs === 'object') ? t.configs : {};
+    var keys = Object.keys(configs);
+    for (var i = 0; i < keys.length; i++) addEditorRow(keys[i], configs[keys[i]]);
+    if (!keys.length) addEditorRow('', '');
+  }
+
+  /* JSON -> fields; false (with the error shown) if it does not read as a template. */
+  function editorFromJson(){
+    var text = tplEd.json.value.trim();
+    if (!text){ editorError('Paste a template’s JSON first.'); return false; }
+    var t;
+    try { t = JSON.parse(text); } catch (e) { editorError('That is not valid JSON: ' + e.message); return false; }
+    if (!t || typeof t !== 'object' || Array.isArray(t)){ editorError('A template is a JSON object.'); return false; }
+    var configs = t.configs;
+    if (configs === undefined){   /* a bare {"mh.x": 1} is a list of variables */
+      configs = {};
+      for (var k in t) if (Object.prototype.hasOwnProperty.call(t, k) && k.indexOf('.') > 0) configs[k] = t[k];
+    }
+    if (!configs || typeof configs !== 'object' || Array.isArray(configs)){ editorError('"configs" must be an object of variable: value.'); return false; }
+    for (var key in configs){
+      var v = configs[key];
+      if (v !== null && typeof v === 'object'){ editorError(key + ': a value must be a number, text or true/false.'); return false; }
+    }
+    fillEditor({ title: t.title, author: t.author, description: t.description, configs: configs });
+    if (!tplEd.name.value.trim() && t.name) tplEd.name.value = toText(t.name);
+    editorError('');
+    return true;
+  }
+
+  function showEditorTab(tab){
+    if (tab === tplEd.tab) return;
+    if (tab === 'json'){
+      var t = editorTemplate();
+      if (!t) return;
+      tplEd.json.value = JSON.stringify(t, null, 2);
+    } else if (!editorFromJson()) return;
+    tplEd.tab = tab;
+    tplEd.tabVars.setAttribute('aria-selected', tab === 'vars' ? 'true' : 'false');
+    tplEd.tabJson.setAttribute('aria-selected', tab === 'json' ? 'true' : 'false');
+    tplEd.varsPane.hidden = tab !== 'vars';
+    tplEd.jsonPane.hidden = tab !== 'json';
+  }
+
+  function fillVarNames(){
+    if (tplEd.names.childNodes.length || !state.allVars.length) return;
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < state.allVars.length; i++){
+      var o = document.createElement('option');
+      o.value = state.allVars[i];
+      frag.appendChild(o);
+    }
+    tplEd.names.appendChild(frag);
+  }
+
+  /* t: a template from the catalogue to edit, or null for a new one; heading for the new ones' kinds */
+  function openTemplateEditor(t, heading){
+    tplEd.original = (t && t.name) ? toText(t.name) : '';
+    tplEd.heading.textContent = heading || (tplEd.original ? 'Edit ' + (toText(t.title) || tplEd.original) : 'New template');
+    tplEd.name.value = tplEd.original;
+    fillEditor(t || {});
+    tplEd.json.value = '';
+    tplEd.tab = 'vars';
+    tplEd.tabVars.setAttribute('aria-selected', 'true');
+    tplEd.tabJson.setAttribute('aria-selected', 'false');
+    tplEd.varsPane.hidden = false;
+    tplEd.jsonPane.hidden = true;
+    tplEd.overwrite.hidden = true;
+    editorError('');
+    el.tplList.hidden = true;
+    tplEd.root.hidden = false;
+    tplEd.title.focus();
+    if (state.allVarsLoaded) fillVarNames();
+    else if (!state.allVarsLoading) loadAllVars(true);   /* fills the names when it lands */
+  }
+
+  function closeTemplateEditor(){
+    tplEd.root.hidden = true;
+    el.tplList.hidden = false;
+  }
+
+  function saveEditor(overwrite){
+    if (tplEd.tab === 'json' && !editorFromJson()) return;
+    var t = editorTemplate();
+    if (!t) return;
+    var name = tplEd.name.value.trim() || t.title;
+    if (!name){ editorError('Give the template a title or a file name.'); tplEd.title.focus(); return; }
+    editorError('');
+    tplEd.overwrite.hidden = true;
+    t.name = name;
+    t.original = tplEd.original;
+    if (overwrite) t.overwrite = true;
+    templateCall('/api/template-save', t, tplEd.save).then(function(data){
+      if (!data) return;
+      if (data.status === 'exists'){
+        editorError(toText(data.message) + ' Overwrite it, or change the file name.');
+        tplEd.overwrite.hidden = false;
+        return;
+      }
+      if (data.status === 'saved') closeTemplateEditor();
+      else editorError(toText(data.message));
+    });
+  }
+
+  function newFromConfig(){
+    fetch('/api/ini-cvars', { headers: { 'Accept': 'application/json' } })
+      .then(function(response){
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return readJSON(response);
+      })
+      .then(function(data){
+        var configs = (data && data.configs && typeof data.configs === 'object') ? data.configs : {};
+        if (!Object.keys(configs).length) toast('error', 'MTNet sets no console variables right now: the template starts empty.');
+        openTemplateEditor(null, 'New template from the current config');
+        fillEditor({ configs: configs });
+      })
+      .catch(function(err){
+        toast('error', 'Could not read the current config' + (err && err.message ? ' (' + err.message + ').' : '.'));
+      });
+  }
+
+  function openImport(){
+    openTemplateEditor(null, 'Import a template');
+    tplEd.tab = 'json';
+    tplEd.tabVars.setAttribute('aria-selected', 'false');
+    tplEd.tabJson.setAttribute('aria-selected', 'true');
+    tplEd.varsPane.hidden = true;
+    tplEd.jsonPane.hidden = false;
+    tplEd.json.value = '';
+    tplEd.json.focus();
+  }
+
   /* ---------- catalogue --------------------------------------------------- */
 
   /* The catalogue is far bigger than what the server sends, so it is fetched
@@ -2051,6 +2427,7 @@ kbd{
         state.allVars = names.sort();
         state.allVarsLoaded = true;
         state.allVarsLoading = false;
+        fillVarNames();
         state.allVarsError = '';
         renderCatalogue();
         if (!silent) toast('ok', 'Console variable catalogue refreshed.');
@@ -2316,7 +2693,13 @@ kbd{
   }
 
   function resetConfig(){
-    if (!window.confirm('Reset every console variable to the values the server sends?')) return;
+    /* asked on the button itself: the game's browser shows no dialogs */
+    if (!resetConfig.armed){
+      resetConfig.armed = setTimeout(function(){ resetConfig.armed = 0; el.btnReset.textContent = 'Reset all'; }, 4000);
+      el.btnReset.textContent = 'Reset all? Click again';
+      return;
+    }
+    clearTimeout(resetConfig.armed); resetConfig.armed = 0; el.btnReset.textContent = 'Reset all';
 
     el.btnReset.disabled = true;
     fetch(API.reset, { method: 'POST' })
@@ -2363,6 +2746,16 @@ kbd{
       state.templatesError = '';
       loadTemplates(false);
     });
+    $('btnTplNew').addEventListener('click', function(){ openTemplateEditor(null); });
+    $('btnTplFromConfig').addEventListener('click', newFromConfig);
+    $('btnTplImport').addEventListener('click', openImport);
+    tplEd.tabVars.addEventListener('click', function(){ showEditorTab('vars'); });
+    tplEd.tabJson.addEventListener('click', function(){ showEditorTab('json'); });
+    tplEd.addRow.addEventListener('click', function(){ addEditorRow('', '').focus(); });
+    tplEd.save.addEventListener('click', function(){ saveEditor(false); });
+    tplEd.overwrite.addEventListener('click', function(){ saveEditor(true); });
+    tplEd.cancel.addEventListener('click', closeTemplateEditor);
+    tplEd.root.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeTemplateEditor(); });
     el.btnRefreshCatalogue.addEventListener('click', function(){
       state.allVarsError = '';
       loadAllVars(false);
@@ -2456,6 +2849,29 @@ kbd{
   loadConfig(true);
   loadEvents(true);
   loadTemplates(true);
+})();
+</script>
+<div id="tip" role="tooltip"></div>
+<script>
+/* a title becomes our own hover tip */
+(function(){
+  var tip = document.getElementById('tip'), cur = null;
+  function text(e){ if (e.hasAttribute('title')){ e.dataset.tip = e.getAttribute('title'); e.removeAttribute('title'); } return e.dataset.tip || ''; }
+  function place(ev){
+    var r = tip.getBoundingClientRect(), x = ev.clientX + 16, y = ev.clientY + 20;
+    if (x + r.width > innerWidth - 8) x = ev.clientX - r.width - 12;
+    if (y + r.height > innerHeight - 8) y = ev.clientY - r.height - 14;
+    tip.style.left = Math.max(6, x) + 'px'; tip.style.top = Math.max(6, y) + 'px';
+  }
+  document.addEventListener('mouseover', function(ev){
+    var e = ev.target.closest('[title],[data-tip]');
+    if (e === cur) return;
+    cur = e; var t = e ? text(e) : '';
+    tip.textContent = t; tip.classList.toggle('on', !!t); if (t) place(ev);
+  });
+  document.addEventListener('mousemove', function(ev){ if (cur){ tip.textContent = text(cur); place(ev); } });
+  document.addEventListener('mouseleave', function(){ cur = null; tip.classList.remove('on'); });
+  document.addEventListener('pointerdown', function(){ tip.classList.remove('on'); });
 })();
 </script>
 </body>

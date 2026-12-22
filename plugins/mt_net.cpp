@@ -23,7 +23,7 @@
 //
 // shortcut: the proxy forwards what it does not understand, so a game that
 // asks for something new still works -- it just is not tempered yet.
-// The panel is opened in the browser with CTRL+F9 (see openPanel).
+// CTRL+F9 opens the panel inside the game (see openPanel).
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -43,6 +43,7 @@
 
 #include "../include/mt_plugin.hpp"
 #include "../src/ini_merge.h"
+#include "ingame_browser.hpp"
 
 using namespace mt;
 
@@ -162,27 +163,56 @@ void setGameUrlsLive(void*) {
 // Enough for the config payloads ({"mh.x": 2.0}) without a dependency. The
 // value is kept as its raw text, so a number stays a number when it is put
 // back.
+// A JSON string at body[i] (its opening quote), decoded into out; i is left after the closing quote.
+bool readStr(const std::string& body, size_t& i, std::string& out) {
+    if (i >= body.size() || body[i] != '"') return false;
+    out.clear();
+    for (i++; i < body.size(); i++) {
+        char c = body[i];
+        if (c == '"') { i++; return true; }
+        if (c != '\\') { out += c; continue; }
+        if (++i >= body.size()) return false;
+        switch (body[i]) {
+        case 'n': out += '\n'; break;
+        case 'r': out += '\r'; break;
+        case 't': out += '\t'; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'u': {
+            if (i + 4 >= body.size()) return false;
+            unsigned cp = (unsigned)strtoul(body.substr(i + 1, 4).c_str(), nullptr, 16);
+            i += 4;
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 6 < body.size() && body[i + 1] == '\\' && body[i + 2] == 'u') {
+                unsigned lo = (unsigned)strtoul(body.substr(i + 3, 4).c_str(), nullptr, 16);
+                if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 6; }
+            }
+            if (cp < 0x80) out += (char)cp;
+            else if (cp < 0x800) { out += (char)(0xC0 | cp >> 6); out += (char)(0x80 | (cp & 63)); }
+            else if (cp < 0x10000) { out += (char)(0xE0 | cp >> 12); out += (char)(0x80 | (cp >> 6 & 63)); out += (char)(0x80 | (cp & 63)); }
+            else { out += (char)(0xF0 | cp >> 18); out += (char)(0x80 | (cp >> 12 & 63)); out += (char)(0x80 | (cp >> 6 & 63)); out += (char)(0x80 | (cp & 63)); }
+            break;
+        }
+        default: out += body[i]; break;   // \" \\ \/
+        }
+    }
+    return false;
+}
+
 bool parseFlatJson(const std::string& body, std::vector<std::pair<std::string, std::string>>& out) {
     size_t i = body.find('{');
     if (i == std::string::npos) return false;
     for (i++; i < body.size();) {
         while (i < body.size() && (body[i] == ',' || isspace((unsigned char)body[i]))) i++;
         if (i >= body.size() || body[i] == '}') break;
-        if (body[i] != '"') return false;
-        size_t e = body.find('"', ++i);
-        if (e == std::string::npos) return false;
-        std::string key = body.substr(i, e - i);
-        i = e + 1;
+        std::string key;
+        if (!readStr(body, i, key)) return false;
         while (i < body.size() && isspace((unsigned char)body[i])) i++;
         if (i >= body.size() || body[i] != ':') return false;
         i++;
         while (i < body.size() && isspace((unsigned char)body[i])) i++;
         std::string val;
         if (i < body.size() && body[i] == '"') {
-            size_t ve = body.find('"', ++i);
-            if (ve == std::string::npos) return false;
-            val = body.substr(i, ve - i);   // the text, without the quotes
-            i = ve + 1;
+            if (!readStr(body, i, val)) return false;   // the text, without the quotes
         } else {
             size_t ve = i;
             while (ve < body.size() && body[ve] != ',' && body[ve] != '}') ve++;
@@ -203,7 +233,10 @@ std::string jsonEscape(const std::string& s) {
         case '\n': o += "\\n";  break;
         case '\r': o += "\\r";  break;
         case '\t': o += "\\t";  break;
-        default:   o += c;      break;
+        default:
+            if ((unsigned char)c < 0x20) { char u[8]; snprintf(u, sizeof u, "\\u%04x", c); o += u; }
+            else o += c;
+            break;
         }
     }
     return o;
@@ -246,9 +279,13 @@ std::string configsObject(const std::string& body) {
     if (at == std::string::npos) return body;
     size_t open = body.find('{', at);
     if (open == std::string::npos) return "";
-    size_t close = body.find('}', open);
-    if (close == std::string::npos) return "";
-    return body.substr(open, close - open + 1);
+    std::string skip;
+    for (size_t i = open + 1; i < body.size();) {   // the first } outside a string closes it
+        if (body[i] == '"') { if (!readStr(body, i, skip)) return ""; continue; }
+        if (body[i] == '}') return body.substr(open, i - open + 1);
+        i++;
+    }
+    return "";
 }
 
 std::string readFile(const std::wstring& path) {
@@ -396,6 +433,13 @@ std::string randomText(int n) {
     for (int i = 0; i < n; i++) out[i] = alphabet[buf[i] % m];
     return out;
 }
+struct Template {
+    std::string name, title, description, author, created;
+    std::vector<std::pair<std::string, std::string>> configs;
+};
+std::string templateFileName(const std::string& s);
+std::string templateJson(const Template& t);
+std::string jsonString(const std::string& body, const char* key);
 int unhide(std::string& body);
 bool selfCheck() {
     std::vector<std::pair<std::string, std::string>> ours{{"mh.x", "9"}};
@@ -416,6 +460,18 @@ bool selfCheck() {
     ok = ok && rnd.size() == 20;
     std::string hosts = "{\"hosts\":[{\"hide\":2,\"x\":1},{\"hide\":0},{\"hide\":12}]}";
     ok = ok && unhide(hosts) == 1 && hosts == "{\"hosts\":[{\"hide\":0,\"x\":1},{\"hide\":0},{\"hide\":12}]}";
+    // template editing: escaped strings survive, names cannot leave the folder, a file reads back as it was written
+    parsed.clear();
+    ok = ok && parseFlatJson("{\"a \\\"b\\\"\":\"x\\\\y\\u00e9}\"}", parsed) && parsed.size() == 1 &&
+         parsed[0].first == "a \"b\"" && parsed[0].second == "x\\y\xc3\xa9}";
+    ok = ok && jsonString("{\"title\" : \"say \\\"hi\\\"\"}", "title") == "say \"hi\"";
+    ok = ok && configsObject("{\"configs\":{\"a\":\"}\",\"b\":2},\"z\":1}") == "{\"a\":\"}\",\"b\":2}";
+    ok = ok && templateFileName("..\\..\\Evil/Name x10!") == "evil_name_x10" && templateFileName("../").empty();
+    Template rt{"t", "T \"q\"", "line\nbreak", "me", "2026-11-26T00:00:00", {{"mh.a", "1"}, {"r.b", "on"}}};
+    std::string rtj = templateJson(rt);
+    std::vector<std::pair<std::string, std::string>> rtc;
+    ok = ok && jsonString(rtj, "title") == rt.title && jsonString(rtj, "description") == rt.description &&
+         parseFlatJson(configsObject(rtj), rtc) && rtc == rt.configs;
     MT_LOG("self-check: %s", ok ? "ok" : "FAILED");
     return ok;
 }
@@ -656,19 +712,14 @@ std::string jsonString(const std::string& body, const char* key) {
     std::string pat = std::string("\"") + key + "\"";
     size_t at = body.find(pat);
     if (at == std::string::npos) return "";
-    size_t colon = body.find(':', at + pat.size());
-    if (colon == std::string::npos) return "";
-    size_t q = body.find('"', colon);
-    if (q == std::string::npos) return "";
-    size_t e = body.find('"', q + 1);
-    if (e == std::string::npos) return "";
-    return body.substr(q + 1, e - q - 1);
+    size_t i = at + pat.size();
+    while (i < body.size() && isspace((unsigned char)body[i])) i++;
+    if (i >= body.size() || body[i] != ':') return "";
+    for (i++; i < body.size() && isspace((unsigned char)body[i]); i++) {}
+    std::string out;
+    return readStr(body, i, out) ? out : "";
 }
 
-struct Template {
-    std::string name, title, description, author;
-    std::vector<std::pair<std::string, std::string>> configs;
-};
 
 std::vector<Template> loadTemplates() {
     std::vector<Template> out;
@@ -686,11 +737,141 @@ std::vector<Template> loadTemplates() {
         t.title = jsonString(body, "title");
         t.description = jsonString(body, "description");
         t.author = jsonString(body, "author");
+        t.created = jsonString(body, "created");
         if (!parseFlatJson(configsObject(body), t.configs)) t.configs.clear();
         out.push_back(t);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return out;
+}
+
+// ---- editing templates from the panel (2026-11-26) ----
+// A new name becomes a file name: lower case, [a-z0-9_] only, so nothing can leave the folder. An existing
+// template is only ever found by its name in the folder listing, never by a path built from the request.
+std::string templateFileName(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        char l = (char)tolower((unsigned char)c);
+        bool ok = (l >= 'a' && l <= 'z') || (l >= '0' && l <= '9');
+        if (ok) o += l;
+        else if (!o.empty() && o.back() != '_') o += '_';
+        if (o.size() >= 60) break;
+    }
+    while (!o.empty() && o.back() == '_') o.pop_back();
+    return o;
+}
+
+std::string templateJson(const Template& t) {
+    std::string o = "{\n  \"title\": \"" + jsonEscape(t.title) + "\",\n  \"description\": \"" + jsonEscape(t.description) +
+                    "\",\n  \"author\": \"" + jsonEscape(t.author) + "\",\n  \"created\": \"" + jsonEscape(t.created) +
+                    "\",\n  \"configs\": {";
+    for (size_t i = 0; i < t.configs.size(); i++)
+        o += std::string(i ? "," : "") + "\n    \"" + jsonEscape(t.configs[i].first) + "\": " + jsonValue(t.configs[i].second);
+    return o + (t.configs.empty() ? "}\n}\n" : "\n  }\n}\n");
+}
+
+bool templateExists(const std::string& name) {
+    return GetFileAttributesW((templatesDir() + L"\\" + toWide(name) + L".json").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool writeTemplate(const Template& t) {
+    CreateDirectoryW(templatesDir().c_str(), nullptr);
+    std::wstring path = templatesDir() + L"\\" + toWide(t.name) + L".json", tmp = path + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    std::string body = templateJson(t);
+    bool ok = fwrite(body.data(), 1, body.size(), f) == body.size();
+    ok = fclose(f) == 0 && ok;
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+const Template* findTemplate(const std::vector<Template>& ts, const std::string& name) {
+    for (auto& t : ts) if (!name.empty() && t.name == name) return &t;
+    return nullptr;
+}
+
+std::string nowIso() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char b[32];
+    snprintf(b, sizeof b, "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+
+std::string tplAnswer(const char* status, const std::string& message, const std::string& name = "") {
+    return std::string("{\"status\":\"") + status + "\",\"message\":\"" + jsonEscape(message) + "\"" +
+           (name.empty() ? "" : ",\"name\":\"" + jsonEscape(name) + "\"") + "}";
+}
+
+// {"original": "<name or empty>", "name", "title", "description", "author", "configs": {...}, "overwrite": true}
+// No original: a new template. Original = name: saved in place. Original != name: renamed (new file, old one removed).
+std::string saveTemplate(const std::string& body) {
+    Template t;
+    t.title = trim(jsonString(body, "title"));
+    t.description = jsonString(body, "description");
+    t.author = trim(jsonString(body, "author"));
+    std::string original = jsonString(body, "original");
+    std::string wanted = jsonString(body, "name");
+    t.name = templateFileName(wanted.empty() ? t.title : wanted);
+    bool overwrite = body.find("\"overwrite\":true") != std::string::npos;
+    if (t.name.empty()) return tplAnswer("error", "Give the template a name (letters or digits).");
+    if (body.find("\"configs\"") == std::string::npos || !parseFlatJson(configsObject(body), t.configs))
+        return tplAnswer("error", "Could not read the template's variables.");
+    for (auto& p : t.configs) {   // applying writes them as ini lines: key=value
+        bool ok = p.first.find('.') != std::string::npos;
+        for (char c : p.first) ok = ok && (isalnum((unsigned char)c) || c == '_' || c == '.');
+        if (!ok) return tplAnswer("error", "\"" + p.first + "\" is not a console variable name.");
+        if (p.second.find_first_of("\r\n") != std::string::npos)
+            return tplAnswer("error", "The value of " + p.first + " has a line break in it.");
+    }
+    if (t.title.empty()) t.title = t.name;
+    std::vector<Template> ts = loadTemplates();
+    const Template* old = findTemplate(ts, original);
+    if (!original.empty() && !old) return tplAnswer("error", "There is no template called " + original + " any more.");
+    if ((!old || old->name != t.name) && findTemplate(ts, t.name) && !overwrite)
+        return tplAnswer("exists", "A template called " + t.name + " already exists.", t.name);
+    t.created = old && !old->created.empty() ? old->created : nowIso();
+    if (!writeTemplate(t)) return tplAnswer("error", "Could not write " + t.name + ".json.");
+    if (old && old->name != t.name) DeleteFileW((templatesDir() + L"\\" + toWide(old->name) + L".json").c_str());
+    MT_LOG("template %s %s: %zu variable(s)", t.name.c_str(), old ? (old->name != t.name ? "renamed" : "saved") : "created",
+           t.configs.size());
+    return tplAnswer("saved", t.title + " saved.", t.name);
+}
+
+std::string duplicateTemplate(const std::string& body) {
+    std::vector<Template> ts = loadTemplates();
+    const Template* src = findTemplate(ts, jsonString(body, "name"));
+    if (!src) return tplAnswer("error", "No template called that.");
+    Template t = *src;
+    std::string base = templateFileName(src->name + "_copy");
+    t.name = base;
+    for (int n = 2; findTemplate(ts, t.name) || templateExists(t.name); n++) t.name = base + std::to_string(n);
+    t.title = (src->title.empty() ? src->name : src->title) + " (copy)";
+    t.created = nowIso();
+    if (!writeTemplate(t)) return tplAnswer("error", "Could not write " + t.name + ".json.");
+    MT_LOG("template %s duplicated as %s", src->name.c_str(), t.name.c_str());
+    return tplAnswer("saved", t.title + " created.", t.name);
+}
+
+std::string deleteTemplate(const std::string& body) {
+    std::vector<Template> ts = loadTemplates();
+    const Template* t = findTemplate(ts, jsonString(body, "name"));
+    if (!t) return tplAnswer("error", "No template called that.");
+    if (!DeleteFileW((templatesDir() + L"\\" + toWide(t->name) + L".json").c_str()))
+        return tplAnswer("error", "Could not delete " + t->name + ".json.");
+    MT_LOG("template %s deleted", t->name.c_str());
+    return tplAnswer("deleted", (t->title.empty() ? t->name : t->title) + " deleted.", t->name);
+}
+
+// The file as it is on disk, for Copy JSON.
+std::string exportTemplate(const std::string& body) {
+    std::vector<Template> ts = loadTemplates();
+    const Template* t = findTemplate(ts, jsonString(body, "name"));
+    if (!t) return tplAnswer("error", "No template called that.");
+    return "{\"status\":\"ok\",\"name\":\"" + jsonEscape(t->name) + "\",\"json\":\"" +
+           jsonEscape(readFile(templatesDir() + L"\\" + toWide(t->name) + L".json")) + "\"}";
 }
 
 // ---- the engine's console variables ----
@@ -939,7 +1120,7 @@ std::string apiAnswer(const Request& req) {
             if (i) out += ",";
             out += "{\"name\":\"" + jsonEscape(ts[i].name) + "\",\"title\":\"" + jsonEscape(ts[i].title) +
                    "\",\"description\":\"" + jsonEscape(ts[i].description) + "\",\"author\":\"" + jsonEscape(ts[i].author) +
-                   "\",\"variables\":" + std::to_string(ts[i].configs.size()) +
+                   "\",\"created\":\"" + jsonEscape(ts[i].created) + "\",\"variables\":" + std::to_string(ts[i].configs.size()) +
                    ",\"configs\":" + flatJson(ts[i].configs) + "}";
         }
         out += "]";
@@ -970,9 +1151,11 @@ std::string apiAnswer(const Request& req) {
         out += "]";
         return out;
     }
-    if (path == "/api/list-templates") return "{\"templates\":[]}";
-    if (path == "/api/save-template" || path == "/api/load-template")
-        return "{\"status\":\"error\",\"message\":\"templates are not in this build yet\"}";
+    if (path == "/api/template-save") return saveTemplate(req.body);
+    if (path == "/api/template-duplicate") return duplicateTemplate(req.body);
+    if (path == "/api/template-delete") return deleteTemplate(req.body);
+    if (path == "/api/template-export") return exportTemplate(req.body);
+    if (path == "/api/ini-cvars") return "{\"configs\":" + flatJson(cvarOverrides()) + "}";   // what [CVars] holds now
     return "";
 }
 
@@ -1240,337 +1423,9 @@ void panelListener(int port) {
     closesocket(s);
 }
 
-// ---- the tablet: CTRL+F9 puts our panel in the game's own browser ----
-// The game draws its UI in UMG, but it also has a UWebBrowser (the in-game
-// web view). We do not draw anything ourselves: we tell that browser to load
-// our panel, and the panel is our own page. That is the whole trick -- the
-// game draws it, we serve it.
-std::string g_panelUnused;         // (kept: the panel page lives above)
-std::string g_gamePage;          // the page the game was showing, so we can go back
-std::atomic<bool> g_tabletOpen{false};
-
-std::wstring g_panelUrl() {
-    return L"http://localhost:" + std::to_wstring(g_cfg.webPort) + L"/panel";
-}
-
-// The properties of a function, with their offsets inside its parameter
-// block: the block is a struct, and we fill it by hand.
-struct Param { std::string name; int offset; };
-
-std::vector<Param> fnParams(uintptr_t func) {
-    std::vector<Param> out;
-    uintptr_t p = get<uintptr_t>(func + L().struct_child_props);
-    while (p) {
-        out.push_back({name(get<uint32_t>(p + L().field_name)), get<int32_t>(p + L().field_offset)});
-        p = get<uintptr_t>(p + L().field_next);
-    }
-    return out;
-}
-
-// An FString property: a TArray of wchar, {data, count, max}.
-std::string readStringProp(uintptr_t func, void* parms, const char* prop) {
-    for (auto& p : fnParams(func)) {
-        if (p.name != prop) continue;
-        const wchar_t* data = *(const wchar_t**)((char*)parms + p.offset);
-        int count = *(int32_t*)((char*)parms + p.offset + sizeof(const wchar_t*));
-        if (!data || count <= 0 || count > 4096) return {};
-        return toNarrow(std::wstring(data, (size_t)count));
-    }
-    return {};
-}
-
-int onLoadURL(uintptr_t, uintptr_t func, void* parms, void*) {
-    std::string url = readStringProp(func, parms, "NewURL");
-    // Remember the game's own page, so the second press can put it back.
-    if (!url.empty() && url.find("localhost") == std::string::npos) g_gamePage = url;
-    return 0;
-}
-
-// ---- the tablet: a UMG widget the game draws, holding our panel page ----
-// The game's UI is UMG, and it already ships widgets that contain a
-// UWebBrowser (the leaderboard, the main menu). We do not draw anything and
-// we do not create objects: UWidgetBlueprintLibrary::Create builds the
-// widget for us, AddToViewport puts it on screen, and we point its browser at
-// our panel. Everything stays in this dll -- no extra dependency, no change
-// to the loader.
-uintptr_t g_tablet = 0;          // the widget instance we created
-uintptr_t g_tabletBrowser = 0;   // its web browser
-
-// Class lookups walk the whole object table, and that table is huge in a
-// running game. So: compare name indices instead of strings, and remember
-// what was found. A name that is not loaded yet is not remembered -- it may
-// arrive later.
-struct ClassCache { const char* name; uintptr_t cls; };
-ClassCache g_classCache[24];
-int g_classCacheCount = 0;
-
-uintptr_t findClassByName(const char* want) {
-    for (int i = 0; i < g_classCacheCount; i++)
-        if (!strcmp(g_classCache[i].name, want)) return g_classCache[i].cls;
-    uint32_t idx = (uint32_t)api->name_index(want);
-    if (!idx) return 0;
-    uintptr_t found = 0;
-    int n = api->num_objects();
-    for (int i = 0; i < n && !found; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || get<uint32_t>(o + L().obj_name) != idx) continue;
-        if (objName(classOf(o)) != "Class") continue;
-        found = o;
-    }
-    if (found && g_classCacheCount < 24) {
-        g_classCache[g_classCacheCount].name = want;
-        g_classCache[g_classCacheCount].cls = found;
-        g_classCacheCount++;
-    }
-    return found;
-}
-
-uintptr_t findCDO(uintptr_t cls) {
-    int n = api->num_objects();
-    for (int i = 0; i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (o && classOf(o) == cls) return o;
-    }
-    return 0;
-}
-
-uintptr_t findPlayerController() {
-    uintptr_t cls = findClassByName("PlayerController");
-    if (!cls) return 0;
-    int n = api->num_objects();
-    uintptr_t fallback = 0;
-    for (int i = 0; i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || !api->is_a(classOf(o), cls)) continue;
-        // The class default object is in the table too and it has no world:
-        // hand it to the engine as a world context and every widget call
-        // comes back empty.
-        if (isCDO(o)) continue;
-        if (!fallback) fallback = o;
-        // A local player's controller is the one that has a Player.
-        int off = api->field_offset(cls, "Player");
-        if (off >= 0 && get<uintptr_t>(o + off)) return o;
-    }
-    return fallback;
-}
-
-// A static function needs the class default object as its "this".
-uintptr_t functionOwner(const char* fnName) {
-    uintptr_t fn = api->find_object("Function", fnName, "WidgetBlueprintLibrary");
-    if (!fn) return 0;
-    uintptr_t cls = findClassByName("WidgetBlueprintLibrary");
-    return cls ? findCDO(cls) : 0;
-}
-
-void callRemoveFromParent(uintptr_t widget) {
-    uintptr_t fn = api->find_object("Function", "RemoveFromParent", "Widget");
-    if (!fn) { MT_LOG("tablet: RemoveFromParent is not in the game"); return; }
-    char parms[64] = {0};
-    api->process_event(widget, fn, parms);
-}
-
-void callAddToViewport(uintptr_t widget, int z) {
-    uintptr_t fn = api->find_object("Function", "AddToViewport", "UserWidget");
-    if (!fn) { MT_LOG("tablet: AddToViewport is not in the game"); return; }
-    auto ps = fnParams(fn);
-    int off = 0;
-    for (auto& p : ps)
-        if (p.name == "ZOrder") off = p.offset;
-    char parms[64] = {0};
-    int32_t z32 = z;
-    memcpy(parms + off, &z32, sizeof z32);
-    api->process_event(widget, fn, parms);
-}
-
-// UWidgetBlueprintLibrary::Create(WorldContextObject, WidgetType, OwningPlayer)
-uintptr_t createWidget(uintptr_t cls, uintptr_t pc) {
-    uintptr_t fn = api->find_object("Function", "Create", "WidgetBlueprintLibrary");
-    uintptr_t owner = functionOwner("Create");
-    if (!fn || !owner) {
-        MT_LOG("tablet: Create is missing (fn %p, owner %p)", (void*)fn, (void*)owner);
-        return 0;
-    }
-    uintptr_t userWidget = findClassByName("UserWidget");
-    MT_LOG("tablet: Create(%s): a UserWidget? %s", objName(cls).c_str(),
-           (userWidget && api->is_a(cls, userWidget)) ? "yes" : "NO");
-    auto ps = fnParams(fn);
-    for (auto& p : ps) MT_LOG("tablet: Create param %s at %d", p.name.c_str(), p.offset);
-    uintptr_t vals[3] = {pc, cls, pc};
-    const char* pnames[3] = {"WorldContextObject", "WidgetType", "OwningPlayer"};
-    char parms[128] = {0};
-    int retOff = -1;
-    for (int i = 0; i < 3; i++) {
-        int off = -1;
-        for (auto& p : ps) {
-            if (p.name == pnames[i]) off = p.offset;
-            if (p.name == "ReturnValue") retOff = p.offset;
-        }
-        if (off < 0) { MT_LOG("tablet: Create has no %s", pnames[i]); return 0; }
-        memcpy(parms + off, &vals[i], sizeof(uintptr_t));
-    }
-    if (retOff < 0) { MT_LOG("tablet: Create has no return value"); return 0; }
-    api->process_event(owner, fn, parms);
-    uintptr_t widget = 0;
-    memcpy(&widget, parms + retOff, sizeof widget);
-    MT_LOG("tablet: Create(%s) -> %p", objName(cls).c_str(), (void*)widget);
-    return widget;
-}
-
-// A web browser the game already has on screen, if it has one.
-uintptr_t findLiveBrowser() {
-    uintptr_t cls = findClassByName("WebBrowser");
-    if (!cls) return 0;
-    int n = api->num_objects();
-    for (int i = 0; i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || classOf(o) != cls) continue;
-        // The class default object is a browser too, and it is first in the
-        // table: pointing it at a URL goes nowhere.
-        if (isCDO(o)) continue;
-        return o;
-    }
-    return 0;
-}
-
-// The widget's own web browser, whichever of the game's widgets we used.
-uintptr_t widgetBrowser(uintptr_t widget, uintptr_t cls) {
-    static const char* props[] = {"MotorTownWeb", "NoticeWebBrowser", "WebBrowser"};
-    for (const char* prop : props) {
-        int off = api->field_offset(cls, prop);
-        if (off < 0) { MT_LOG("tablet: %s has no property %s", objName(cls).c_str(), prop); continue; }
-        uintptr_t browser = get<uintptr_t>(widget + off);
-        MT_LOG("tablet: %s.%s -> %p", objName(cls).c_str(), prop, (void*)browser);
-        if (browser) return browser;
-    }
-    return 0;
-}
-
-void callLoadURL(uintptr_t browser, const std::wstring& url) {
-    uintptr_t fn = api->find_object("Function", "LoadURL", "WebBrowser");
-    if (!fn) { MT_LOG("tablet: LoadURL is not in the game"); return; }
-    int off = 0;
-    for (auto& p : fnParams(fn))
-        if (p.name == "NewURL") off = p.offset;
-    struct { const wchar_t* data; int32_t count; int32_t max; } fs{url.c_str(), (int32_t)url.size(), (int32_t)url.size() + 1};
-    char parms[256] = {0};
-    memcpy(parms + off, &fs, sizeof fs);
-    api->process_event(browser, fn, parms);
-}
-
-// Any widget class of the game that holds a web browser, found by shape
-// rather than by name: the property's own class is a UWebBrowser.
-uintptr_t findWebWidgetClass(std::string& propName) {
-    uintptr_t userWidget = findClassByName("UserWidget");
-    uintptr_t webBrowser = findClassByName("WebBrowser");
-    if (!userWidget || !webBrowser) return 0;
-    int n = api->num_objects();
-    for (int i = 0; i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || objName(classOf(o)) != "Class") continue;   // a class
-        if (!api->is_a(o, userWidget)) continue;                // a UUserWidget
-        for (uintptr_t c = o; c; c = get<uintptr_t>(c + L().struct_super)) {
-            for (uintptr_t f = get<uintptr_t>(c + L().struct_child_props); f; f = get<uintptr_t>(f + L().field_next)) {
-                if (get<uintptr_t>(f + 8) != webBrowser) continue;   // the FField's class
-                propName = name(get<uint32_t>(f + L().field_name));
-                return o;
-            }
-        }
-    }
-    return 0;
-}
-
-// The blueprint of a native widget class: it is the one with a widget tree,
-// and the one whose web browser is filled in. It is in the object table once
-// the player has seen that screen.
-uintptr_t findSubclass(uintptr_t base) {
-    static uintptr_t cached = 0;
-    if (cached) return cached;
-    uintptr_t classClass = findClassByName("Class");
-    if (!classClass) return 0;
-    int n = api->num_objects();
-    for (int i = 0; i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || o == base) continue;
-        if (classOf(o) != classClass) continue;      // only classes
-        if (api->is_a(o, base)) { cached = o; return o; }
-    }
-    return 0;
-}
-
-// The widget that owns a browser: a browser lives in a widget tree, and the
-// tree lives in the widget.
-uintptr_t ownerWidget(uintptr_t browser) {
-    uintptr_t userWidget = findClassByName("UserWidget");
-    if (!userWidget) return 0;
-    int depth = 0;
-    for (uintptr_t o = browser; o; o = get<uintptr_t>(o + L().obj_outer)) {
-        if (depth++ < 4) MT_LOG("tablet: browser outer: %s", objName(classOf(o)).c_str());
-        if (api->is_a(classOf(o), userWidget)) return o;
-    }
-    return 0;
-}
-
-void toggleTablet(void*) {
-    if (g_tablet) {                       // close it
-        callRemoveFromParent(g_tablet);
-        g_tablet = g_tabletBrowser = 0;
-        g_tabletOpen = false;
-        MT_LOG("tablet: closed");
-        return;
-    }
-    // The game's own web view: the browser is already wired up, all it needs
-    // is its widget on screen.
-    uintptr_t live = findLiveBrowser();
-    if (live) {
-        uintptr_t owner = ownerWidget(live);
-        if (owner) {
-            callAddToViewport(owner, 1000);
-            callLoadURL(live, g_panelUrl());
-            g_tablet = owner;
-            g_tabletBrowser = live;
-            g_tabletOpen = true;
-            MT_LOG("tablet: open in the game's own web view (%s)", objName(owner).c_str());
-            return;
-        }
-        MT_LOG("tablet: the game's web browser belongs to no widget");
-    }
-    uintptr_t pc = findPlayerController();
-    if (!pc) { MT_LOG("tablet: no player controller -- the game is not in a world yet"); return; }
-    MT_LOG("tablet: player controller %p", (void*)pc);
-    // The game's own web widgets, best first: the leaderboard is the one the
-    // player is looking at when they ask about reviews and rankings.
-    static const char* classes[] = {"LeaderboardWidget_C", "LeaderboardWidget",
-                                    "MainMenuWidget_C", "MainMenuWidget",
-                                    "TownStateWidget_C", "TownStateWidget"};
-    for (const char* name : classes) {
-        uintptr_t cls = findClassByName(name);
-        if (!cls) { MT_LOG("tablet: no class called %s", name); continue; }
-        // The blueprint first: it is the one with a widget tree.
-        uintptr_t bp = findSubclass(cls);
-        uintptr_t order[2] = {bp, cls};
-        for (int k = 0; k < 2; k++) {
-            uintptr_t tryCls = order[k];
-            if (!tryCls) continue;
-            uintptr_t widget = createWidget(tryCls, pc);
-            if (!widget) { MT_LOG("tablet: %s: Create returned nothing", objName(tryCls).c_str()); continue; }
-            callAddToViewport(widget, 1000);
-            uintptr_t browser = widgetBrowser(widget, tryCls);
-            if (!browser) { MT_LOG("tablet: %s: created, but it has no web browser", objName(tryCls).c_str()); callRemoveFromParent(widget); continue; }
-            callLoadURL(browser, g_panelUrl());
-            g_tablet = widget;
-            g_tabletBrowser = browser;
-            g_tabletOpen = true;
-            MT_LOG("tablet: open (%s)", objName(tryCls).c_str());
-            return;
-        }
-    }
-    MT_LOG("tablet: none of the game's web widgets could be made -- the panel is at http://localhost:%d/panel", g_cfg.webPort);
-}
-
-// The panel: our own page, on our own port, in the player's browser ----
-// The game's UI is UMG and its web view belongs to a widget we do not own, so
-// the panel is not drawn in the game: it is a page, and CTRL+F9 puts it in
-// the player's browser. The port is ours alone and it is local only.
+// ---- the panel: our own page, on our own port, local only ----
+// CTRL+F9 shows it inside the game (ingame_browser.hpp), or in the player's own
+// browser with [MTNet] InGame=0, or when the in-game window cannot be made.
 int g_panelPort = 0;
 
   void serveLocal(SOCKET client) {
@@ -1591,21 +1446,23 @@ int g_panelPort = 0;
     closesocket(client);
   }
 
-  // The first free port from the one we are told to start at.
+  // The first free port from the one we are told to start at; the last try is port 0, any free port: Windows (Hyper-V /
+  // WinNAT) can reserve a whole range at boot, and on 12-22 8081-8380 was taken, so Ctrl+F9 had nothing to open.
 void panelServer(int firstPort) {
     for (int port = firstPort; port < firstPort + 32; port++) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) return;
-        BOOL yes = TRUE;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof yes);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons((u_short)port);
+        addr.sin_port = htons((u_short)(port == firstPort + 31 ? 0 : port));
         if (bind(s, (sockaddr*)&addr, sizeof addr) == SOCKET_ERROR || listen(s, 16) == SOCKET_ERROR) {
             closesocket(s);
             continue;
         }
+        int al = sizeof addr;
+        getsockname(s, (sockaddr*)&addr, &al);
+        port = ntohs(addr.sin_port);
         g_panelPort = port;
         MT_LOG("panel: http://127.0.0.1:%d/panel", port);
         while (!g_stop) {
@@ -1619,10 +1476,13 @@ void panelServer(int firstPort) {
     MT_LOG("panel: no free port from %d", firstPort);
 }
 
+bool g_inGame = true;   // [MTNet] InGame
+
 void openPanel() {
     if (!g_panelPort) { MT_LOG("panel: not up yet"); return; }
     wchar_t url[128];
     swprintf(url, 128, L"http://127.0.0.1:%d/panel", g_panelPort);
+    if (g_inGame && gamebrowser::toggle(url)) return;
     ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
     MT_LOG("panel: opened %ls", url);
 }
@@ -1647,6 +1507,7 @@ void keyThread() {
             }
         }
         if (!f9) down = false;
+        gamebrowser::tick();
         Sleep(30);
     }
 }
@@ -1714,11 +1575,8 @@ static DWORD WINAPI run(LPVOID) {
         int panelPort = (int)iniNum(L"mt_net.ini", L"MTNet", L"PanelPort", 8091);
         panel = std::thread(panelListener, panelPort);
     }
-    // The tablet: the game's own web browser, and the key that opens it.
-    static const char* kLoadUrl[] = {"LoadURL"};
-    for (int tries = 0; tries < 30 && !api->watch_functions(kLoadUrl, 1, onLoadURL, nullptr); tries++)
-        Sleep(1000);
-    MT_LOG("CTRL+F9 opens the panel in your browser");
+    g_inGame = iniNum(L"mt_net.ini", L"MTNet", L"InGame", 1) != 0;
+    MT_LOG("CTRL+F9 opens the panel %s", g_inGame ? "in the game" : "in your browser");
     std::thread(panelServer, (int)iniNum(L"mt_net.ini", L"MTNet", L"UiPort", 8090)).detach();
     std::thread(keyThread).detach();
     if (upstreamOk(g_cfg.target)) {
